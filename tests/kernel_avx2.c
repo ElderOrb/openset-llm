@@ -17,8 +17,18 @@
 #include <immintrin.h>
 typedef uint16_t ggml_half;
 typedef struct { uint8_t qs[24]; uint8_t qh[2]; ggml_half d; } block_ptq1_0;
-#define GGML_CPU_FP16_TO_FP32(h) _cvtsh_ss(h)
-#define GGML_CPU_FP32_TO_FP16(f) _cvtss_sh((f), 0)
+// GCC/Clang expose the scalar F16C conversions as _cvtsh_ss/_cvtss_sh. MSVC does
+// not declare those names at all (only the vector forms _mm_cvtph_ps /
+// _mm_cvtps_ph), so use the vector intrinsics for both toolchains: one lane in,
+// one lane out, same single conversion.
+static inline float ptq1_half_to_float(ggml_half h) {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16((short) h)));
+}
+static inline ggml_half ptq1_float_to_half(float f) {
+    return (ggml_half) _mm_extract_epi16(_mm_cvtps_ph(_mm_set1_ps(f), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), 0);
+}
+#define GGML_CPU_FP16_TO_FP32(h) ptq1_half_to_float(h)
+#define GGML_CPU_FP32_TO_FP16(f) ptq1_float_to_half(f)
 #define PTQ1F_NO_GGML
 #define PTQ1F_MIN(a, b) ((a) < (b) ? (a) : (b))
 #include "ptq1-common.h"
@@ -121,7 +131,11 @@ static int run_case(int64_t rows, int64_t k, int64_t m) {
         if (memcmp(out, ref, (size_t) (rows * m) * sizeof(float)) != 0) { printf("FAIL small-batch kernel M=%lld rows=%lld k=%lld\n", (long long) m, (long long) rows, (long long) k); ++bad; }
         if (!isnan(out[rows * m])) { printf("FAIL small-batch kernel wrote past the last row\n"); ++bad; }
     }
-    free(w); free(e.packed); free(acts); free(acts_ref); free(x); free(ref); free(out);
+    // packed / acts / acts_ref came from aligned_alloc: on Windows that is
+    // _aligned_malloc, which must be released with _aligned_free and never with
+    // free(). ptq1_free_aligned is free() on glibc and _aligned_free here.
+    free(w); ptq1_free_aligned(e.packed); ptq1_free_aligned(acts); ptq1_free_aligned(acts_ref);
+    free(x); free(ref); free(out);
     return bad;
 }
 
