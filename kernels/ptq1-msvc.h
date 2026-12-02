@@ -50,10 +50,19 @@
 #  define PTQ1_ALWAYS_INLINE __attribute__((always_inline)) inline
 #endif
 
-#if defined(_MSC_VER)
+// ---------------------------------------------------------------- Windows ----
+// The Windows block is guarded on _WIN32, not _MSC_VER, because mingw-w64 needs
+// the same three shims and is not MSVC. winpthreads does exist there, but it must
+// NOT be included: ggml-cpu.c's own `#if defined(_WIN32)` block already declares
+// pthread_t / pthread_create / pthread_join / sched_yield (HANDLE-based) before
+// any kernel header is reached, so pulling in the real <pthread.h> afterwards
+// makes GCC reject both sides as conflicting types. The mutex is the one thing
+// ggml does not provide, so it comes from SRWLOCK here for both toolchains.
+#if defined(_WIN32)
 
 #include <stdlib.h>
 #include <stdint.h>
+#include <malloc.h>
 // NOMINMAX is mandatory, not cosmetic: windows.h defines `min`/`max` as macros,
 // which breaks every std::min / std::max in the C++ translation units that reach
 // these kernels (ops.cpp) with "illegal token on right side of '::'".
@@ -89,14 +98,19 @@
 #endif
 
 // 2. aligned allocation -------------------------------------------------------
-static __inline void * ptq1_msvc_aligned_alloc(size_t align, size_t size) {
+// One path on Windows for both toolchains: MSVC has no aligned_alloc symbol at
+// all, and this mingw-w64 UCRT does not declare one either. _aligned_malloc and
+// _aligned_free exist in <malloc.h> for both, so use them behind the C11
+// argument order the kernels call, and pair every allocation with _aligned_free
+// -- plain free() on _aligned_malloc memory corrupts the heap (0xC0000374).
+static __inline void * ptq1_win_aligned_alloc(size_t align, size_t size) {
     return _aligned_malloc(size, align);
 }
-static __inline void ptq1_msvc_aligned_free(void * p) {
+static __inline void ptq1_win_aligned_free(void * p) {
     _aligned_free(p);
 }
-#  define aligned_alloc(a, s) ptq1_msvc_aligned_alloc((a), (s))
-#  define ptq1_free_aligned(p) ptq1_msvc_aligned_free(p)
+#  define aligned_alloc(a, s)   ptq1_win_aligned_alloc((a), (s))
+#  define ptq1_free_aligned(p)  ptq1_win_aligned_free(p)
 
 // 3. mutex --------------------------------------------------------------------
 #  define pthread_mutex_t           SRWLOCK
@@ -104,8 +118,10 @@ static __inline void ptq1_msvc_aligned_free(void * p) {
 #  define pthread_mutex_lock(m)     AcquireSRWLockExclusive(m)
 #  define pthread_mutex_unlock(m)   ReleaseSRWLockExclusive(m)
 
-// 4. GCC atomics and thread-local ---------------------------------------------
-// x86-64 TSO: aligned pointer/int loads and stores are already acquire/release.
+// 4. GCC atomics and thread-local -- MSVC only --------------------------------
+// mingw's GCC has both natively, so only MSVC needs them replaced. x86-64 TSO:
+// aligned pointer/int loads and stores are already acquire/release.
+#if defined(_MSC_VER)
 #  ifndef __ATOMIC_ACQUIRE
 #    define __ATOMIC_ACQUIRE 2
 #  endif
@@ -119,9 +135,17 @@ static __inline void ptq1_msvc_aligned_free(void * p) {
 #  define __atomic_store_n(p, v, order)    (*(p) = (v))
 #  define __atomic_add_fetch(p, v, order)  (++(*(p)))
 #  define __thread                         __declspec(thread)
+#endif
 
-#endif // _MSC_VER
+#endif // _WIN32
 
-#if !defined(_MSC_VER)
+// mingw-w64 declares aligned_alloc only from UCRT 10.0.20348 on and behind
+// _ISOC11_SOURCE; MSVC has no such symbol at all. Both get the same fallback,
+// which keeps the (align, size) argument order of the C11 spelling the kernels
+// call, unlike _aligned_malloc's (size, align).
+#if !defined(_WIN32)
 #  define ptq1_free_aligned(p) free(p)
+#endif
+#if defined(_MSC_VER)
+#  define ptq1_free_aligned(p) ptq1_win_aligned_free(p)
 #endif
