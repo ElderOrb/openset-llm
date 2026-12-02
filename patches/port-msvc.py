@@ -50,7 +50,11 @@ EDITS["ptq1-avx2.inc"] = [
      '// true on MSVC.\n'
      '#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)'),
     ('#define PTQ1A_OK 1\n#include <immintrin.h>\n#include <pthread.h>',
-     '#define PTQ1A_OK 1\n#include <immintrin.h>\n#if !defined(_MSC_VER)\n#include <pthread.h>\n#endif'),
+     '#define PTQ1A_OK 1\n#include <immintrin.h>\n'
+     '// ptq1-msvc: no real pthread.h on Windows. ggml-cpu.c already declares the\n'
+     '// HANDLE-based pthread_t/pthread_create/pthread_join before this point, and\n'
+     '// winpthreads would collide with them; the one mutex comes from SRWLOCK.\n'
+     '#if !defined(_WIN32)\n#include <pthread.h>\n#endif'),
     ('static const uint8_t ptq1a_tab[2][32] __attribute__((aligned(32))) = {',
      'static const PTQ1_ALIGN(32) uint8_t ptq1a_tab[2][32] = {'),
     ('static inline __attribute__((always_inline)) void ptq1a_panel_np(',
@@ -68,7 +72,7 @@ EDITS["ptq1-avx2.inc"] = [
 EDITS["ptq1-fast.inc"] = [
     ('#include <immintrin.h>\n#include <pthread.h>\n#include <time.h>\n#include <sys/mman.h>',
      '#include <immintrin.h>\n#include <time.h>\n'
-     '#if !defined(_MSC_VER)\n#include <pthread.h>\n#include <sys/mman.h>\n#endif'),
+     '#if !defined(_WIN32)\n#include <pthread.h>\n#include <sys/mman.h>\n#endif'),
 ]
 
 EDITS["attn-fast.inc"] = [
