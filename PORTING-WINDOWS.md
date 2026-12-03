@@ -11,14 +11,18 @@ Haswell throughput.**
 
 ```
 MSVC 19.44.35230 / msvc build
-  llama-bench: pp512 5.59 t/s   tg128 2.23 t/s    (i5-4590S, 4 threads)
+  llama-bench: pp512 5.69 t/s   tg128 2.26 t/s    (i5-4590S, 4 threads, median of 3)
 
 GCC 16.2.0 / mingw build
-  llama-bench: pp512 5.12 t/s   tg128 2.57 t/s    (i5-4590S, 4 threads)
+  llama-bench: pp512 5.50 t/s   tg128 2.54 t/s    (i5-4590S, 4 threads, median of 3)
 ```
 
-Both numbers are from real Haswell hardware, not a VM. See *Measured throughput*
-below for the A/B that proves the 256-bit path is the one running.
+Both numbers are from real Haswell hardware, not a VM. Prefill on this box is
+bimodal with a 29% run-to-run spread, so treat the pp512 figures as a band rather
+than a value, and treat the paltry-looking absolute rate as a memory-bandwidth
+limit (DDR3-1600 dual channel), not as a kernel problem. See *Measured throughput*
+below for the noise floor, the A/B that proves the 256-bit path is the one
+running, and why decode has almost no headroom left here.
 
 ## Why Haswell works without a new kernel
 
@@ -185,22 +189,58 @@ Hardware: `cerberus`, Intel i5-4590S (Haswell, 4C/4T, AVX2 + FMA3, **no
 AVX-512**), 15.9 GiB RAM, Windows 10 22H2 19045. Model:
 `Ternary-Bonsai-2-27B-PTQ1_0.gguf`, 5.53 GiB, 26.90 B params.
 
-### Both toolchains, same machine
+### Read this before the numbers: the noise floor on this box is large
 
-`llama-bench -p 512 -n 128 -r 5`, 4 threads:
+Eight runs of an **identical** configuration (`-p 128 -n 32 -r 5`, 4 threads),
+interleaved on an otherwise idle machine:
+
+| | min | max | spread | sd | CV |
+| --- | --- | --- | --- | --- | --- |
+| pp128 | 4.91 | 6.33 | **29%** | ±0.48 | 8.5% |
+| tg32 | 2.38 | 2.65 | 11% | ±0.09 | 3.6% |
+
+```
+run1 5.43  run3 5.30  run5 4.91  run7 6.16
+run2 5.35  run4 6.33  run6 5.57  run8 5.95
+```
+
+Two clusters are visible (≈5.35 and ≈6.15), so prefill is bimodal — most likely
+two memory/clock states, not a property of the code. **Consequence: any prefill
+difference below ~25% measured in a single run on this machine is not a result.**
+Decode is tighter but still needs repeats for anything under ~10%.
+
+An earlier draft of this document claimed "MSVC ~9% faster on prefill, GCC ~15%
+faster on decode" from one run each. Both figures are inside the noise above and
+have been withdrawn: they were not measuring the toolchain.
+
+### Both toolchains, same machine (repeated, medians)
+
+`llama-bench -p 512 -n 128 -r 5`, 4 threads, 3 runs each, interleaved to spread
+the drift across both builds, median of each:
 
 | toolchain | pp512 | tg128 |
 | --- | --- | --- |
-| GCC 16.2.0 (MinGW, `-march=haswell`) | 5.12 t/s | **2.57 t/s** |
-| MSVC 19.44.35230 (`/arch:AVX2`) | **5.59 t/s** | 2.23 t/s |
+| GCC 16.2.0 (MinGW, `-march=haswell`) | 5.50 t/s | **2.54 t/s** |
+| MSVC 19.44.35230 (`/arch=AVX2`) | **5.69 t/s** | 2.26 t/s |
 
-MSVC is ~9% faster on prefill, GCC ~15% faster on decode. Both are correct; the
-difference is instruction selection, not a path being off.
+Raw: GCC `5.50 / 5.15 / 5.63` and `2.49 / 2.66 / 2.54`; MSVC
+`5.69 / 5.69 / 5.69` and `2.23 / 2.29 / 2.26`.
+
+Prefill: the medians differ by 3.3% (MSVC ahead), well inside the 29% noise
+floor above — **no conclusion**. Note MSVC's prefill was suspiciously repeatable
+(`5.69` three times) while GCC moved over a 9% band, so this is a statement about
+which run happened to land where, not about code generation.
+
+Decode: GCC's median is **12.4% ahead**, and unlike prefill this holds per-run —
+every GCC run beat every MSVC run (min 2.49 vs max 2.29), which clears the 3.6%
+noise floor. That ordering is real on this machine. It is still one machine and
+one compiler pair, so it is not a general toolchain claim.
 
 ### The A/B that proves the fast path is running
 
-`llama-bench -p 128 -n 32 -r 3`, 4 threads, against the fork's own scalar kernel
-via `GGML_PTQ1_FAST=0`:
+This is the only comparison here whose gap clears the noise floor by an order of
+magnitude. `llama-bench -p 128 -n 32 -r 3`, 4 threads, against the fork's own
+scalar kernel via `GGML_PTQ1_FAST=0`:
 
 | build | mode | pp128 | tg32 | prefill | decode |
 | --- | --- | --- | --- | --- | --- |
@@ -214,21 +254,92 @@ A ~3x decode and ~6x prefill gap is not noise: it is the difference between the
 gate, or the compiler flags — a silent regression here produces a build that
 looks fine and runs at a third of the speed.
 
+Checking the margin properly, by pairing the worst fast-path run against the best
+scalar run at the extremes of the noise:
+
+| comparison | worst-case ratio |
+| --- | --- |
+| decode, GCC | 2.9x |
+| decode, MSVC | 2.7x |
+| prefill, GCC | 5.1x |
+| prefill, MSVC | 6.3x |
+
+Even the smallest of those, 2.7x, is an order of magnitude outside 29% noise. The
+individual rates in the table do carry the noise; the conclusion does not.
+
 ### Thread scaling (GCC build)
 
-`llama-bench -p 512 -n 128 -r 5`:
+`llama-bench -p 512 -n 128 -r 5`, single run per row except 4 threads, which is
+the median of the three interleaved runs above:
 
 | threads | pp512 | tg128 |
 | --- | --- | --- |
 | 2 | 3.46 | 1.62 |
-| 4 | 5.12 | 2.57 |
+| 4 | 5.50 | 2.54 |
 
-4 is the physical core count here; there is no SMT to oversubscribe.
+The 2-thread row is one run and therefore subject to the noise floor; treat it as
+indicative of the shape, not a value. The shape itself is clear and survives the
+noise: 2x threads buys well under 2x throughput, which is the memory-bound
+signature below.
 
-Reference scale: upstream measured 19.67 tok/s on 8 AVX-512 vCPUs. This machine
-has 4 Haswell cores and half the vector width, so the gap is expected — and it is
-the first measurement of this kernel family on real Haswell rather than a VM with
-AVX-512 masked off.
+### Why decode cannot go much faster on this hardware
+
+Decode reads essentially the whole model per token, so its ceiling is memory
+bandwidth. This machine's memory was read from SMBIOS rather than assumed: both
+DIMM slots populated, both sticks rated **and configured at DDR3-1600**, i.e.
+dual-channel — a 25.6 GB/s theoretical peak, ~15.4-17.9 GB/s in practice at
+60-70% efficiency.
+
+| threads | tok/s | implied read bandwidth |
+| --- | --- | --- |
+| 2 | 1.62 | 9.6 GB/s |
+| 4 (GCC) | 2.54 | 15.1 GB/s |
+| 4 (MSVC) | 2.26 | 13.4 GB/s |
+
+At 4 threads the kernel is already moving ~15 GB/s, i.e. it is sitting at the
+top of the practically reachable DDR3-1600 range. **Haswell decode here is
+memory-bound, not compute-bound**: a better kernel cannot add much, because the
+bytes have to arrive first. This is also why the AVX2-vs-scalar gain on decode
+(3.1x) is smaller than on prefill (5.9x) — prefill amortises the same bytes over
+32 tokens.
+
+The bandwidth reading also explains the GCC/MSVC decode gap: 15.1 vs 13.4 GB/s is
+the same story seen from the memory side, not a vectorisation difference. Both
+builds run the same kernel; the faster one simply streams the weights closer to
+the wall. The headroom left on this box is on the order of 0-15%, not multiples.
+
+This is the first measurement of this kernel family on real Haswell rather than
+a VM with AVX-512 masked off, and it says the answer to "how much faster can it
+get" is: on this box, on decode, very little.
+
+Reference scale: upstream measured 19.67 tok/s on 8 AVX-512 vCPUs. That is 8
+cores with 4x the vector width and, on a modern platform, several times this
+machine's memory bandwidth. Four Haswell cores landing at ~2.5 tok/s is the
+expected shape, not a defect.
+
+### Knobs that do nothing on this build, and why
+
+The engine exposes `GGML_PTQ1_FL128`, `GGML_PTQ1_K4` and `GGML_PTQ1_THP` for the
+AVX-512 path. On Haswell `ptq1-panel.inc` is compiled out entirely — the whole
+file is behind `__AVX512F__ && __AVX512BW__ && __AVX512VNNI__`
+(`ptq1-fast.inc:24`), and without it those variables are never read. A sweep of
+`FL128=0/1` and `K4=0/1` produced numbers that fell inside the noise floor, as
+the compile-time reasoning predicts; that sweep also ran while a leftover
+`llama-bench` process was still executing, so its values are discarded rather
+than cited.
+
+The same applies to `GGML_PTQ1_FAST=1..7` on a build without AVX-512: the
+dispatch at `ptq1-fast.inc:372` takes the `#else` branch and calls
+`ptq1a_mul_mat` directly, never consulting `ptq1f_mode()`. **All modes 1-7 run
+the same code here.** A sweep of them appeared to show a spread
+(pp128 5.30-6.99, tg32 2.21-2.70) — that spread is the noise floor in the table
+above, not the modes, and that sweep was contaminated by the same stray process.
+They are not tuning knobs on this hardware; treat them as AVX-512-only.
+
+What *is* live on Haswell, from `ptq1-avx2.inc`: `PTQ1A_NT`, `PTQ1A_KC`,
+`PTQ1A_MB`, `PTQ1A_PF`, `PTQ1A_NP` (compile-time), and
+`GGML_PTQ1_AVX2_SMALLM` (runtime, tokens per call up to which the in-register
+kernel runs, default 8).
 
 ## Verifying
 
